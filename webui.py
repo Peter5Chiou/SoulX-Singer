@@ -686,25 +686,104 @@ def _filter_midi_tracks(midi_path: str, selected_keys, out_path: str) -> None:
     new_mid.save(out_path)
 
 
-def _prepare_target_import(midi):
-    """Scan the uploaded target MIDI and expose its tracks for selection in the panel.
+def get_pitch_shift_by_key(midi_key: str) -> int:
+    """
+    根據調號字串（如 'Em', 'C', 'G', 'Am' 等）自動計算對齊音高所需的 Pitch Shift 半音數
+    """
+    key_shift_table = {
+        # --- 小調 (Minor Keys) ---
+        'Am':   0,   # A3 (57) -> A3 (57)
+        'Em':  -5,   # A3 (57) -> E3 (52)  [就是你專案實測的 -5！]
+        'Bm':   2,   # A3 (57) -> B3 (59)
+        'F#m': -3,   # A3 (57) -> F#3 (54)
+        'C#m':  4,   # A3 (57) -> C#4 (61)
+        'G#m': -1,   # A3 (57) -> G#3 (56)
+        'Dm':  -2,   # A3 (57) -> D3 (55)
+        'Gm':   3,   # A3 (57) -> G3 (60)
+        'Cm':  -4,   # A3 (57) -> C3 (53)
+        'Fm':   1,   # A3 (57) -> F3 (58)
+
+        # --- 大調 (Major Keys) ---
+        'C':    0,   # C4 (60) -> C4 (60)
+        'G':   -5,   # C4 (60) -> G3 (55)
+        'D':    2,   # C4 (60) -> D4 (62)
+        'A':   -3,   # C4 (60) -> A3 (57)
+        'E':    4,   # C4 (60) -> E4 (64)
+        'B':   -1,   # C4 (60) -> B3 (59)
+        'F':   -7,   # C4 (60) -> F3 (53)
+        'Bb':  -2,   # C4 (60) -> Bb3 (58)
+        'Eb':   3,   # C4 (60) -> Eb4 (63)
+        'Ab':  -4,   # C4 (60) -> Ab3 (56)
+    }
+
+    # 查表回傳，若遇到未定義的調號則預設回傳 0
+    return key_shift_table.get(midi_key, 0)
+
+
+def _midi_key_signature(midi_path: str) -> str | None:
+    """Read the first key-signature meta event from the MIDI file, returning a key name
+    such as 'C', 'Am', 'G', 'Em', ... Returns None if no key signature is present.
+    """
+    try:
+        mid = mido.MidiFile(midi_path)
+        for track in mid.tracks:
+            for msg in track:
+                if msg.type == "key_signature" and getattr(msg, "key", None):
+                    return msg.key
+    except Exception:
+        return None
+    return None
+
+
+def _prepare_target_import(midi, audio=None, language="zh", current_json=None):
+    """Scan the uploaded target MIDI.
+
+    If the MIDI contains only a single track with notes, import it directly without
+    showing the track-selection dialog. Otherwise expose its tracks for selection in the panel.
     If a .json file with the same filename exists in the same directory, auto-load it as repeat info.
     """
     try:
         midi_path = _resolve_file_path(midi)
         if not midi_path:
-            return gr.update(choices=[], value=[]), gr.update(), gr.skip()
+            return gr.skip(), gr.update(choices=[], value=[]), gr.update(), gr.skip(), gr.skip()
         info = _midi_track_info(midi_path)
+        selectable = [t for t in info if t["notes"] > 0]
+
+        # Read the MIDI key signature and compute the pitch shift to fill into "指定变调".
+        midi_key = _midi_key_signature(midi_path)
+        auto_pitch = get_pitch_shift_by_key(midi_key) if midi_key else 0
+        pitch_update = gr.update(value=int(auto_pitch))
+
+        # Single track: no need to ask which track, import it directly.
+        if len(selectable) == 1:
+            meta_path, _, json_update = _import_selected_target_tracks(
+                midi, audio, language, [selectable[0]["key"]], current_json
+            )
+            return (
+                meta_path,                       # target_metadata
+                gr.update(choices=[], value=[]), # import_tracks
+                gr.update(visible=False),        # import_panel
+                json_update,                     # target_midi_json
+                pitch_update,                    # pitch_shift
+            )
+
+        # Multiple tracks: show the panel for the user to choose.
         choices = [(t["label"], t["key"]) for t in info]
-        selected = [t["key"] for t in info if t["notes"] > 0]
+        selected = [t["key"] for t in selectable]
 
         companion_json = _find_companion_json(midi)
         json_update = companion_json if companion_json else gr.skip()
 
-        return gr.update(choices=choices, value=selected), gr.update(visible=True), json_update
+        return (
+            gr.skip(),                                 # target_metadata
+            gr.update(choices=choices, value=selected),# import_tracks
+            gr.update(visible=True),                   # import_panel
+            json_update,                               # target_midi_json
+            pitch_update,                              # pitch_shift
+        )
     except Exception:
         _print_exception("_prepare_target_import")
-        return gr.update(choices=[], value=[]), gr.update(), gr.skip()
+        return gr.skip(), gr.update(choices=[], value=[]), gr.update(), gr.skip(), gr.skip()
 
 
 def _import_selected_target_tracks(midi, audio, language, selected, current_json=None):
@@ -1299,7 +1378,7 @@ def render_interface() -> gr.Blocks:
                 auto_shift = gr.Dropdown(
                     label=_i18n("auto_shift_label"),
                     choices=[(_i18n("option_yes"), "yes"), (_i18n("option_no"), "no")],
-                    value="yes",
+                    value="no",
                     interactive=True,
                     scale=1,
                 )
@@ -1463,8 +1542,8 @@ def render_interface() -> gr.Blocks:
         )
         target_midi.upload(
             fn=_prepare_target_import,
-            inputs=[target_midi],
-            outputs=[import_tracks, import_panel, target_midi_json],
+            inputs=[target_midi, target_vocal, target_lyric_lang, target_midi_json],
+            outputs=[target_metadata, import_tracks, import_panel, target_midi_json, pitch_shift],
         )
         import_ok.click(
             fn=_import_selected_target_tracks,

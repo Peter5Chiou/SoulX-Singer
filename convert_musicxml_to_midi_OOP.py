@@ -16,6 +16,20 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
 
+# 調號名稱對照表: {基準拍號(含升降記號數, fifths/sharps) + 大小調} -> MIDI key_signature 字串
+# 與 mido 的 _key_signature_decode 對照表一致 ('Em', 'C', 'Am', 'G' 等)
+_KEY_BY_SHARPS = {
+    'major': {
+         0: 'C',  1: 'G',  2: 'D',  3: 'A',  4: 'E',  5: 'B',  6: 'F#',  7: 'C#',
+        -1: 'F', -2: 'Bb', -3: 'Eb', -4: 'Ab', -5: 'Db', -6: 'Gb', -7: 'Cb',
+    },
+    'minor': {
+         0: 'Am',  1: 'Em',  2: 'Bm',  3: 'F#m',  4: 'C#m',  5: 'G#m',  6: 'D#m',  7: 'A#m',
+        -1: 'Dm', -2: 'Gm', -3: 'Cm', -4: 'Fm', -5: 'Bbm', -6: 'Ebm', -7: 'Abm',
+    },
+}
+
+
 # ==============================================================================
 # 1. 領域模型 (Domain Models / Data Transfer Objects)
 # ==============================================================================
@@ -211,6 +225,26 @@ class MusicXmlParser:
               pickup_beats=pickup_beats,
               last_bar_beats=last_bar_beats,
           )
+
+    def extract_key_signature(self, part: music21.stream.Part) -> Optional[str]:
+        """解析指定聲部第一個調號，回傳 MIDI 可用的調號名稱 (如 'Em', 'C')。
+
+        若樂譜明確標示 <mode>（如 minor），會轉為對應的小調名稱；否則以同升降記號的
+        大調處理。找不到調號或無法對應時回傳 None。
+        """
+        try:
+            for ks in part.recurse().getElementsByClass(music21.key.KeySignature):
+                sharps = getattr(ks, 'sharps', None)
+                if sharps is None:
+                    continue
+                mode = str(getattr(ks, 'mode', None) or 'major').lower()
+                mode = 'minor' if mode in ('minor', 'aeolian') else 'major'
+                key_name = _KEY_BY_SHARPS[mode].get(int(sharps))
+                if key_name is not None:
+                    return key_name
+        except Exception as e:
+            print(f'[Warn] 調號解析失敗: {e}')
+        return None
 
     def parse_note_events(self, part: music21.stream.Part) -> List[NoteEvent]:
         """提取連續音符與休止符，保留 MuseScore 式弱起（直接從真實音符開始），並合併延音 (Tie)"""
@@ -497,7 +531,8 @@ class MidiExporter:
         return max(1, int(num)), 16
 
     @classmethod
-    def export(cls, notes: List[ExpandedNote], metadata: ScoreMetadata, output_path: str):
+    def export(cls, notes: List[ExpandedNote], metadata: ScoreMetadata, output_path: str,
+               key_signature: str = None):
         mid = MidiFile(charset='utf-8')
         track = MidiTrack()
         mid.tracks.append(track)
@@ -507,6 +542,10 @@ class MidiExporter:
         # 1. 速度設定 (BPM)
         midi_tempo = int(60000000 / metadata.bpm)
         events.append((0, 0, MetaMessage('set_tempo', tempo=midi_tempo)))
+
+        # 1b. 調號設定 (若來源樂譜有標示調號)
+        if key_signature:
+            events.append((0, 0, MetaMessage('key_signature', key=key_signature)))
 
         # 2. 拍號設定
         has_pickup = metadata.pickup_beats > 0
@@ -628,6 +667,9 @@ class MusicXmlToMidiService:
             # 1. 提取詮釋資料與音符
             metadata = self.parser.extract_metadata(selected_part)
             notes = self.parser.parse_note_events(selected_part)
+            key_signature = self.parser.extract_key_signature(selected_part)
+            if key_signature:
+                print(f"調號: {key_signature}")
 
             # 2. 結構導航與反覆分析
             analyzer = RepeatAnalyzer(selected_part, metadata.second_per_beat)
@@ -647,7 +689,7 @@ class MusicXmlToMidiService:
             midi_path = f"{base_path}_SoulX.mid"
             json_path = f"{base_path}_SoulX.json"
 
-            MidiExporter.export(expanded_notes, metadata, midi_path)
+            MidiExporter.export(expanded_notes, metadata, midi_path, key_signature=key_signature)
             JsonReportExporter.export(self.xml_path, midi_path, metadata, markers, complex_found, segments, json_path)
 
             print(f"🎉 轉換成功！\nMIDI: {midi_path}\nJSON: {json_path}")
