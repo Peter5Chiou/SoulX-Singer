@@ -7,6 +7,7 @@ import math
 import os
 import sys
 import json
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Tuple, Any
 
@@ -45,14 +46,35 @@ class LyricProcessor:
 
     @classmethod
     def map_by_verse(cls, lyrics: List[music21.note.Lyric]) -> Dict[int, str]:
-        """將 music21 的 Lyric 物件清單轉為 {段落編號: 歌詞}，避免延伸音節覆蓋真實文字。"""
+        """將 music21 的 Lyric 物件清單轉為 {段落編號: 歌詞}，避免延伸音節覆蓋真實文字。
+
+        MusicXML 有時用 <syllabic>begin/middle/end</syllabic> 取代連字號。
+        這裡把 begin/middle 的音節補上結尾 '-'，讓下游 G2P 能還原完整單字。
+        """
         mapping: Dict[int, str] = {}
         for lyr in lyrics:
             num = lyr.number
             txt = cls.clean(lyr.text)
+            if txt and getattr(lyr, 'syllabic', None) in ('begin', 'middle'):
+                txt += '-'
             if num not in mapping or (txt and not mapping[num]):
                 mapping[num] = txt
         return mapping
+
+    @classmethod
+    def lyrics_conflict(cls, prev, el) -> bool:
+        """判斷兩個以 tie 相連的音符是否帶有不同歌詞。
+
+        同音高且相連的音符若歌詞不同（例如 "gin" 與 "ia"），代表它們是
+        不同音節而非同一個音的延音，不應合併，否則後面的音節會被丟掉。
+        """
+        prev_map = cls.map_by_verse(prev.lyrics) if prev.lyrics else {}
+        el_map = cls.map_by_verse(el.lyrics) if el.lyrics else {}
+        for num, txt in el_map.items():
+            prev_txt = prev_map.get(num)
+            if txt and prev_txt and txt.rstrip('-') != prev_txt.rstrip('-'):
+                return True
+        return False
 
 
 @dataclass
@@ -62,6 +84,8 @@ class NoteEvent:
     quarter_length: float                # 時值（四分音符為單位）
     lyrics: Dict[int, str] = field(default_factory=dict)  # {verse_number: text}
     measure_number: Optional[int] = None
+    # 延音合併後仍保留各個小節內的時值與歌詞，供編輯器精確還原小節邊界。
+    measure_fragments: List[Tuple[Optional[int], float, Dict[int, str]]] = field(default_factory=list)
 
     @property
     def is_rest(self) -> bool:
@@ -77,6 +101,7 @@ class ExpandedNote:
     measure_number: Optional[int]
     verse_number: int
     is_refrain: bool
+    measure_fragments: List[Tuple[Optional[int], float, Dict[int, str]]] = field(default_factory=list)
 
     @property
     def is_rest(self) -> bool:
@@ -96,6 +121,53 @@ class RepeatMarker:
             'direction': self.direction,
             'end_s': round(self.end_s, 3)
         }
+
+
+@dataclass
+class Ending:
+    """MusicXML 的 1st/2nd ending 範圍（以 measure number 表示）"""
+    number: int
+    start_measure: int
+    end_measure: int
+
+
+def parse_endings(xml_path: str) -> List[Ending]:
+    """從 MusicXML 原始檔解析 <ending> 的起訖小節。
+
+    music21 會忽略 <ending> 元素，因此這裡直接讀 XML。支援有/無 namespace
+    的 MusicXML。
+    """
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (ET.ParseError, OSError):
+        return []
+
+    ns = ''
+    if root.tag.startswith('{'):
+        ns = root.tag.split('}')[0] + '}'
+
+    ranges: Dict[int, Dict[str, int]] = {}
+    for measure in root.iter(f'{ns}measure'):
+        try:
+            m_num = int(measure.get('number'))
+        except (TypeError, ValueError):
+            continue
+        for ending in measure.iter(f'{ns}ending'):
+            try:
+                num = int(ending.get('number', '1'))
+            except (TypeError, ValueError):
+                num = 1
+            typ = ending.get('type', '')
+            if typ == 'start':
+                ranges.setdefault(num, {})['start'] = m_num
+            elif typ in ('stop', 'discontinue'):
+                ranges.setdefault(num, {})['end'] = m_num
+
+    endings: List[Ending] = []
+    for num, rng in sorted(ranges.items()):
+        if 'start' in rng and 'end' in rng:
+            endings.append(Ending(num, rng['start'], rng['end']))
+    return endings
 
 
 @dataclass
@@ -264,9 +336,10 @@ class MusicXmlParser:
         cur_dur: float = 0.0
         cur_lyrics_raw: List[music21.note.Lyric] = []
         cur_m_num = getattr(valid_elements[0], 'measureNumber', None)
+        cur_fragments = []
 
         def flush():
-            nonlocal cur_pitch, cur_dur, cur_lyrics_raw, cur_m_num
+            nonlocal cur_pitch, cur_dur, cur_lyrics_raw, cur_m_num, cur_fragments
             if cur_dur > 0:
                 notes_list.append(
                     NoteEvent(
@@ -274,9 +347,11 @@ class MusicXmlParser:
                         quarter_length=cur_dur,
                         lyrics=LyricProcessor.map_by_verse(cur_lyrics_raw),
                         measure_number=cur_m_num,
+                        measure_fragments=cur_fragments,
                     )
                 )
             cur_pitch, cur_dur, cur_lyrics_raw = None, 0.0, []
+            cur_fragments = []
 
         for i, el in enumerate(valid_elements):
             m_num = getattr(el, 'measureNumber', None)
@@ -291,7 +366,8 @@ class MusicXmlParser:
                     if same_pitch and contiguous:
                         el_tie = getattr(el.tie, 'type', None)
                         prev_tie = getattr(prev.tie, 'type', None)
-                        if el_tie in ('stop', 'continue') or prev_tie in ('start', 'continue'):
+                        if (el_tie in ('stop', 'continue') or prev_tie in ('start', 'continue')) \
+                                and not LyricProcessor.lyrics_conflict(prev, el):
                             is_tie = True
 
             if isinstance(el, music21.note.Rest):
@@ -302,10 +378,12 @@ class MusicXmlParser:
                         quarter_length=float(el.duration.quarterLength),
                         lyrics={},
                         measure_number=m_num,
+                        measure_fragments=[(m_num, float(el.duration.quarterLength), {})],
                     )
                 )
             elif is_tie:
                 cur_dur += float(el.duration.quarterLength)
+                cur_fragments.append((m_num, float(el.duration.quarterLength), LyricProcessor.map_by_verse(el.lyrics)))
                 if el.lyrics:
                     cur_lyrics_raw.extend(el.lyrics)
             else:
@@ -314,6 +392,7 @@ class MusicXmlParser:
                 cur_dur = float(el.duration.quarterLength)
                 cur_lyrics_raw = list(el.lyrics) if el.lyrics else []
                 cur_m_num = m_num
+                cur_fragments = [(m_num, cur_dur, LyricProcessor.map_by_verse(cur_lyrics_raw))]
 
         flush()
         return notes_list
@@ -336,6 +415,14 @@ class RepeatAnalyzer:
 
         ds_m, dc_m, fine_m, segno_m = None, None, None, 1
 
+        # A bare "Coda" text label is only a section marker.  It becomes a
+        # navigation structure only when there is an actual "To Coda" jump.
+        has_to_coda = any(
+            'to coda' in str(getattr(el, 'text', '') or getattr(el, 'content', '')).lower()
+            for m in self.part.getElementsByClass(music21.stream.Measure)
+            for el in m.recurse()
+        )
+
         for m in self.part.getElementsByClass(music21.stream.Measure):
             m_num = int(m.number)
             m_offset_s = round(float(m.offset) * self.second_per_beat, 3)
@@ -356,6 +443,9 @@ class RepeatAnalyzer:
                 elif isinstance(el, music21.repeat.Segno) or text_val == 'segno':
                     segno_m = m_num
                     markers.append(RepeatMarker(m_num, 'segno', m_offset_s))
+                elif isinstance(el, music21.repeat.Coda):
+                    if has_to_coda:
+                        complex_found = True
                 elif isinstance(el, music21.repeat.RepeatExpression):
                     complex_found = True
 
@@ -415,7 +505,8 @@ class PlaybackExpander:
         return active_verses or [1]
 
     def expand(self, markers: List[RepeatMarker], complex_found: bool,
-               nav_info: Optional[NavigationInfo]) -> Tuple[List[Segment], List[ExpandedNote]]:
+               nav_info: Optional[NavigationInfo],
+               endings: Optional[List[Ending]] = None) -> Tuple[List[Segment], List[ExpandedNote]]:
         verse_order = self._get_active_verses()
         segments: List[Segment] = []
         expanded_notes: List[ExpandedNote] = []
@@ -437,23 +528,23 @@ class PlaybackExpander:
                 # Intro Refrain (第一段開頭若有副歌先唱一次)
                 if idx == 0 and refrain_notes:
                     for n in refrain_notes:
-                        expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, n.lyrics.get(1, ""), n.measure_number, 1, True))
+                        expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, n.lyrics.get(1, ""), n.measure_number, 1, True, n.measure_fragments))
                         current_time_s += n.quarter_length * self.second_per_beat
 
                 # 主歌
                 for n in verse_body_notes:
-                    expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, n.lyrics.get(v, ""), n.measure_number, v, False))
+                    expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, n.lyrics.get(v, ""), n.measure_number, v, False, n.measure_fragments))
                     current_time_s += n.quarter_length * self.second_per_beat
 
                 # 回副歌唱至 Fine
                 for n in refrain_notes:
-                    expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, n.lyrics.get(1, ""), n.measure_number, 1, True))
+                    expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, n.lyrics.get(1, ""), n.measure_number, 1, True, n.measure_fragments))
                     current_time_s += n.quarter_length * self.second_per_beat
 
                 # 最後一段後的 Outro
                 if idx == len(verse_order) - 1 and outro_notes:
                     for n in outro_notes:
-                        expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, n.lyrics.get(v, ""), n.measure_number, v, False))
+                        expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, n.lyrics.get(v, ""), n.measure_number, v, False, n.measure_fragments))
                         current_time_s += n.quarter_length * self.second_per_beat
 
                 seg_end_s = current_time_s
@@ -466,17 +557,75 @@ class PlaybackExpander:
                     lyrics_verse=v
                 ))
 
+        elif (not complex_found) and any(mk.direction == 'forward' for mk in markers) \
+                and any(mk.direction == 'backward' for mk in markers) \
+                and any(e.number == 1 for e in (endings or [])):
+            # --- 情況 D: 標準反覆 + 1st/2nd endings ---
+            forward_measures = [mk.measure for mk in markers if mk.direction == 'forward']
+            backward_measures = [mk.measure for mk in markers if mk.direction == 'backward']
+            fwd_m = min(forward_measures)
+            bwd_m = max(backward_measures)
+            e1 = next(e for e in endings if e.number == 1)
+            e2 = next((e for e in endings if e.number == 2), None)
+            max_m = max((n.measure_number for n in self.notes if n.measure_number is not None), default=bwd_m)
+
+            def notes_in(start_m, end_m):
+                return [n for n in self.notes if n.measure_number is not None and start_m <= n.measure_number <= end_m]
+
+            current_time_s = 0.0
+
+            def append_notes(note_list, verse):
+                nonlocal current_time_s
+                for n in note_list:
+                    text = n.lyrics.get(verse, "")
+                    if not text and verse != 1:
+                        text = n.lyrics.get(1, "")
+                    expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, text, n.measure_number, verse, False, n.measure_fragments))
+                    current_time_s += n.quarter_length * self.second_per_beat
+
+            # 第一遍：intro + 反覆段（含 1st ending）
+            st = current_time_s
+            if fwd_m > 1:
+                append_notes(notes_in(1, fwd_m - 1), 1)
+            append_notes(notes_in(fwd_m, bwd_m), 1)
+            segments.append(Segment(
+                seg=1, start_s=st, end_s=current_time_s,
+                start_ms=int(round(st * 1000)), end_ms=int(round(current_time_s * 1000)),
+                lyrics_verse=1
+            ))
+
+            # 第二遍：跳過 1st ending，接 2nd ending，再接到結尾
+            st = current_time_s
+            append_notes(notes_in(fwd_m, e1.start_measure - 1), 2)
+            if e2 is not None:
+                append_notes(notes_in(e2.start_measure, e2.end_measure), 1)
+                append_notes(notes_in(e2.end_measure + 1, max_m), 1)
+            else:
+                append_notes(notes_in(bwd_m + 1, max_m), 1)
+            segments.append(Segment(
+                seg=2, start_s=st, end_s=current_time_s,
+                start_ms=int(round(st * 1000)), end_ms=int(round(current_time_s * 1000)),
+                lyrics_verse=2
+            ))
+
         elif complex_found or not any(mk.direction == 'backward' for mk in markers):
             # --- 情況 B: 複雜未支援結構 或 無反覆小節線 ---
-            total_qlen = sum(n.quarter_length for n in self.notes)
-            total_s = total_qlen * self.second_per_beat * max(1, len(verse_order))
-            segments.append(Segment(
-                seg=1, start_s=0.0, end_s=total_s, start_ms=0,
-                end_ms=int(round(total_s * 1000)), lyrics_verse=verse_order[0]
-            ))
-            for v in verse_order:
+            # 每個段落各跑一遍完整音符序列，並在每一遍的結束點建立切割邊界，
+            # 供 webui 的 repeat-JSON 分段合成使用（切點對齊段落結束，而非等距 60 秒）。
+            current_time_s = 0.0
+            for idx, v in enumerate(verse_order):
+                st = current_time_s
+
                 for n in self.notes:
-                    expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, n.lyrics.get(v, ""), n.measure_number, v, False))
+                    expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, n.lyrics.get(v, ""), n.measure_number, v, False, n.measure_fragments))
+                    current_time_s += n.quarter_length * self.second_per_beat
+
+                en = current_time_s
+                segments.append(Segment(
+                    seg=idx + 1, start_s=st, end_s=en,
+                    start_ms=int(round(st * 1000)), end_ms=int(round(en * 1000)),
+                    lyrics_verse=v
+                ))
 
         else:
             # --- 情況 C: 標準反覆小節線 (:||) ---
@@ -491,7 +640,7 @@ class PlaybackExpander:
                 for n in self.notes:
                     if (not is_last_verse) and (repeat_end_m is not None) and (n.measure_number is not None) and (n.measure_number > repeat_end_m):
                         continue
-                    expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, n.lyrics.get(v, ""), n.measure_number, v, False))
+                    expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, n.lyrics.get(v, ""), n.measure_number, v, False, n.measure_fragments))
                     current_time_s += n.quarter_length * self.second_per_beat
 
                 en = current_time_s
@@ -624,9 +773,50 @@ class JsonReportExporter:
     """輸出包含 Repeat Markers 與 Segments 分段資訊的 JSON 檔"""
 
     @staticmethod
+    def build_measures(notes: List[ExpandedNote], metadata: ScoreMetadata,
+                       include_lyrics: bool = True) -> List[Dict[str, Any]]:
+        """按展開後 MIDI 的 tick 時軸輸出小節；跨小節延音不會吞掉小節線。"""
+        measures = []
+        tick = 0
+        # 與 MidiExporter 相同的整數速度，避免長曲累積時間誤差。
+        seconds_per_tick = int(60000000 / metadata.bpm) / 1000000 / MidiExporter.TICKS_PER_BEAT
+        for note in notes:
+            fragments = note.measure_fragments or [(note.measure_number, note.quarter_length,
+                                                     {note.verse_number: note.lyric_text})]
+            note_ticks = int(round(note.quarter_length * MidiExporter.TICKS_PER_BEAT))
+            used_ticks = 0
+            beats = 0.0
+            for j, (number, duration, lyrics) in enumerate(fragments):
+                beats += duration
+                # 分配延音內部 ticks，總和必須等於 MIDI 寫出的合併音符長度。
+                boundary = note_ticks if j == len(fragments) - 1 else int(round(beats * MidiExporter.TICKS_PER_BEAT))
+                duration_ticks = boundary - used_ticks
+                used_ticks = boundary
+                if duration_ticks <= 0:
+                    continue
+                identity = (number, note.verse_number, note.is_refrain)
+                if not measures or identity != (measures[-1]['measure'], measures[-1]['lyrics_verse'], measures[-1]['is_refrain']):
+                    measures.append({'playback_index': len(measures) + 1, 'measure': number,
+                                     'lyrics_verse': note.verse_number, 'is_refrain': note.is_refrain,
+                                     'start_tick': tick, 'end_tick': tick})
+                    if include_lyrics:
+                        measures[-1]['lyrics'] = ''
+                tick += duration_ticks
+                measures[-1]['end_tick'] = tick
+                if include_lyrics and not note.is_rest:
+                    measures[-1]['lyrics'] += lyrics.get(note.verse_number, '')
+        for measure in measures:
+            for edge in ('start', 'end'):
+                seconds = measure[edge + '_tick'] * seconds_per_tick
+                measure[edge + '_s'] = round(seconds, 6)
+                measure[edge + '_ms'] = round(seconds * 1000)
+        return measures
+
+    @staticmethod
     def export(source_xml: str, midi_path: str, metadata: ScoreMetadata,
                markers: List[RepeatMarker], complex_found: bool,
-               segments: List[Segment], output_path: str):
+               segments: List[Segment], output_path: str,
+               notes: Optional[List[ExpandedNote]] = None, include_lyrics: bool = True):
         payload = {
             "source": os.path.basename(source_xml),
             "midi": os.path.basename(midi_path),
@@ -637,6 +827,21 @@ class JsonReportExporter:
             "complex_repeat_present": complex_found,
             "segments": [s.to_dict() for s in segments],
         }
+        if notes is not None:
+            payload['schema_version'] = 2
+            payload['time_signature'] = [metadata.time_signature_num, metadata.time_signature_den]
+            payload['measures'] = JsonReportExporter.build_measures(notes, metadata, include_lyrics)
+            # Store editable split positions as playback-measure boundaries. A
+            # value of 5 means a cut immediately after playback measure 5.
+            measure_ends = [(m['end_ms'], m['playback_index']) for m in payload['measures'][:-1]]
+            split_points = []
+            for segment in segments[:-1]:
+                if not measure_ends:
+                    continue
+                _, playback_index = min(measure_ends, key=lambda item: abs(item[0] - segment.end_ms))
+                if playback_index not in split_points:
+                    split_points.append(playback_index)
+            payload['split_points'] = sorted(split_points)
         with open(output_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
 
@@ -655,7 +860,8 @@ class MusicXmlToMidiService:
     def get_track_names(self) -> List[str]:
         return list(self.parser.get_parts().keys())
 
-    def convert(self, part_name: Optional[str] = None, show_popup: bool = True):
+    def convert(self, part_name: Optional[str] = None, show_popup: bool = True,
+                include_lyrics: bool = True):
         try:
             parts = self.parser.get_parts()
             if not parts:
@@ -674,15 +880,18 @@ class MusicXmlToMidiService:
             # 2. 結構導航與反覆分析
             analyzer = RepeatAnalyzer(selected_part, metadata.second_per_beat)
             markers, complex_found, nav_info = analyzer.analyze()
+            endings = parse_endings(self.xml_path)
 
             if complex_found:
-                print("偵測到未支援之複雜反覆結構 (例如 Coda 標記等)，此版不分割，整首送往模型。")
+                print("偵測到未支援之複雜反覆結構 (例如 Coda 標記等)，依段落各播一遍，每段結束點建立切割邊界。")
             elif nav_info:
                 print(f"偵測到導航結構 ({nav_info.nav_type})，已自動展開為標準演出順序。")
+            elif endings:
+                print(f"偵測到反覆 endings: {[(e.number, e.start_measure, e.end_measure) for e in endings]}，已展開反覆順序。")
 
             # 3. 展開順序
             expander = PlaybackExpander(notes, metadata.second_per_beat)
-            segments, expanded_notes = expander.expand(markers, complex_found, nav_info)
+            segments, expanded_notes = expander.expand(markers, complex_found, nav_info, endings)
 
             # 4. 輸出檔案
             base_path, _ = os.path.splitext(self.xml_path)
@@ -690,7 +899,8 @@ class MusicXmlToMidiService:
             json_path = f"{base_path}_SoulX.json"
 
             MidiExporter.export(expanded_notes, metadata, midi_path, key_signature=key_signature)
-            JsonReportExporter.export(self.xml_path, midi_path, metadata, markers, complex_found, segments, json_path)
+            JsonReportExporter.export(self.xml_path, midi_path, metadata, markers, complex_found,
+                                      segments, json_path, expanded_notes, include_lyrics)
 
             print(f"🎉 轉換成功！\nMIDI: {midi_path}\nJSON: {json_path}")
 

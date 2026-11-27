@@ -1,0 +1,92 @@
+{
+  "source": "test.musicxml",
+  "midi": "test_SoulX.mid",
+  "bpm": 82,
+  "ticks_per_beat": 480,
+  "second_per_beat": 0.732,
+  "repeat_markers": [],
+  "complex_repeat_present": false,
+  "segments": [
+    {
+      "seg": 1,
+      "start_s": 0.0,
+      "end_s": 12.073,
+      "start_ms": 0,
+      "end_ms": 12073,
+      "lyrics_verse": 1
+    }
+  ],
+  "schema_version": 2,
+  "time_signature": [
+    4,
+    4
+  ],
+  "measures": [
+    {
+      "playback_index": 1,
+      "measure": 1,
+      "lyrics_verse": 1,
+      "is_refrain": false,
+      "start_tick": 0,
+      "end_tick": 480,
+      "lyrics": "沒有",
+      "start_s": 0.0,
+      "start_ms": 0,
+      "end_s": 0.731707,
+      "end_ms": 732
+    },
+    {
+      "playback_index": 2,
+      "measure": 2,
+      "lyrics_verse": 1,
+      "is_refrain": false,
+      "start_tick": 480,
+      "end_tick": 2160,
+      "lyrics": "一個憂",
+      "start_s": 0.731707,
+      "start_ms": 732,
+      "end_s": 3.292682,
+      "end_ms": 3293
+    },
+    {
+      "playback_index": 3,
+      "measure": 3,
+      "lyrics_verse": 1,
+      "is_refrain": false,
+      "start_tick": 2160,
+      "end_tick": 4080,
+      "lyrics": "患耶",
+      "start_s": 3.292682,
+      "start_ms": 3293,
+      "end_s": 6.21951,
+      "end_ms": 6220
+    },
+    {
+      "playback_index": 4,
+      "measure": 4,
+      "lyrics_verse": 1,
+      "is_refrain": false,
+      "start_tick": 4080,
+      "end_tick": 6000,
+      "lyrics": "穌不能擔",
+      "start_s": 6.21951,
+      "start_ms": 6220,
+      "end_s": 9.146337,
+      "end_ms": 9146
+    },
+    {
+      "playback_index": 5,
+      "measure": 5,
+      "lyrics_verse": 1,
+      "is_refrain": false,
+      "start_tick": 6000,
+      "end_tick": 7920,
+      "lyrics": "當沒有",
+      "start_s": 9.146337,
+      "start_ms": 9146,
+      "end_s": 12.073165,
+      "end_ms": 12073
+    }
+  ],
+  "split_points": []
+}

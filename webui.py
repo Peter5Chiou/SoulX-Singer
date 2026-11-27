@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import random
 import shutil
 import sys
@@ -686,53 +687,67 @@ def _filter_midi_tracks(midi_path: str, selected_keys, out_path: str) -> None:
     new_mid.save(out_path)
 
 
-def get_pitch_shift_by_key(midi_key: str) -> int:
-    """
-    根據調號字串（如 'Em', 'C', 'G', 'Am' 等）自動計算對齊音高所需的 Pitch Shift 半音數
-    """
-    key_shift_table = {
-        # --- 小調 (Minor Keys) ---
-        'Am':   0,   # A3 (57) -> A3 (57)
-        'Em':  -5,   # A3 (57) -> E3 (52)  [就是你專案實測的 -5！]
-        'Bm':   2,   # A3 (57) -> B3 (59)
-        'F#m': -3,   # A3 (57) -> F#3 (54)
-        'C#m':  4,   # A3 (57) -> C#4 (61)
-        'G#m': -1,   # A3 (57) -> G#3 (56)
-        'Dm':  -2,   # A3 (57) -> D3 (55)
-        'Gm':   3,   # A3 (57) -> G3 (60)
-        'Cm':  -4,   # A3 (57) -> C3 (53)
-        'Fm':   1,   # A3 (57) -> F3 (58)
-
-        # --- 大調 (Major Keys) ---
-        'C':    0,   # C4 (60) -> C4 (60)
-        'G':   -5,   # C4 (60) -> G3 (55)
-        'D':    2,   # C4 (60) -> D4 (62)
-        'A':   -3,   # C4 (60) -> A3 (57)
-        'E':    4,   # C4 (60) -> E4 (64)
-        'B':   -1,   # C4 (60) -> B3 (59)
-        'F':   -7,   # C4 (60) -> F3 (53)
-        'Bb':  -2,   # C4 (60) -> Bb3 (58)
-        'Eb':   3,   # C4 (60) -> Eb4 (63)
-        'Ab':  -4,   # C4 (60) -> Ab3 (56)
-    }
-
-    # 查表回傳，若遇到未定義的調號則預設回傳 0
-    return key_shift_table.get(midi_key, 0)
-
-
-def _midi_key_signature(midi_path: str) -> str | None:
-    """Read the first key-signature meta event from the MIDI file, returning a key name
-    such as 'C', 'Am', 'G', 'Em', ... Returns None if no key signature is present.
+def compute_auto_pitch_shift(prompt_metadata_path: str, target_metadata_path: str, control: str = "score") -> int:
+    """根據原作者模型之演算法，依 Prompt 與 Target 之音高自動計算半音變調量：
+    - score 控制模式: median(Prompt note pitches) - median(Target note pitches)
+    - melody 控制模式: round(log2(median(Prompt f0) / median(Target f0)) * 12)
     """
     try:
-        mid = mido.MidiFile(midi_path)
-        for track in mid.tracks:
-            for msg in track:
-                if msg.type == "key_signature" and getattr(msg, "key", None):
-                    return msg.key
-    except Exception:
-        return None
-    return None
+        with open(prompt_metadata_path, "r", encoding="utf-8") as f:
+            prompt_list = json.load(f)
+        with open(target_metadata_path, "r", encoding="utf-8") as f:
+            target_list = json.load(f)
+
+        if not prompt_list or not target_list:
+            return 0
+
+        if control == "score":
+            pt_pitches = []
+            for item in prompt_list:
+                for p_str in item.get("note_pitch", "").split():
+                    val = int(p_str)
+                    if val >= 1:
+                        pt_pitches.append(val)
+
+            gt_pitches = []
+            for item in target_list:
+                for p_str in item.get("note_pitch", "").split():
+                    val = int(p_str)
+                    if val >= 1:
+                        gt_pitches.append(val)
+
+            if pt_pitches and gt_pitches:
+                pt_med = float(np.median(pt_pitches))
+                gt_med = float(np.median(gt_pitches))
+                shift = int(round(pt_med - gt_med))
+                return shift
+
+        # melody 模式或 fallback 使用 f0
+        pt_f0s = []
+        for item in prompt_list:
+            for f_str in item.get("f0", "").split():
+                val = float(f_str)
+                if val > 0:
+                    pt_f0s.append(val)
+
+        gt_f0s = []
+        for item in target_list:
+            for f_str in item.get("f0", "").split():
+                val = float(f_str)
+                if val > 0:
+                    gt_f0s.append(val)
+
+        if pt_f0s and gt_f0s:
+            pt_med = float(np.median(pt_f0s))
+            gt_med = float(np.median(gt_f0s))
+            if gt_med > 0 and pt_med > 0:
+                shift = int(round(math.log2(pt_med / gt_med) * 12))
+                return shift
+
+        return 0
+    except Exception as e:
+        print(f"[compute_auto_pitch_shift] warning: {e}", file=sys.stderr)
+        return 0
 
 
 def _prepare_target_import(midi, audio=None, language="zh", current_json=None):
@@ -749,10 +764,8 @@ def _prepare_target_import(midi, audio=None, language="zh", current_json=None):
         info = _midi_track_info(midi_path)
         selectable = [t for t in info if t["notes"] > 0]
 
-        # Read the MIDI key signature and compute the pitch shift to fill into "指定变调".
-        midi_key = _midi_key_signature(midi_path)
-        auto_pitch = get_pitch_shift_by_key(midi_key) if midi_key else 0
-        pitch_update = gr.update(value=int(auto_pitch))
+        # 上傳新 MIDI 時，將指定變調重設為 0，讓模型能以自動變調運行
+        pitch_update = gr.update(value=0)
 
         # Single track: no need to ask which track, import it directly.
         if len(selectable) == 1:
@@ -1146,19 +1159,30 @@ def _run_synthesis(
         target_meta_path = _resolve_file_path(target_metadata)
         if not prompt_wav_path or not os.path.isfile(prompt_wav_path):
             gr.Warning(message=_i18n("warn_missing_synthesis"))
-            return None
+            return None, gr.skip()
         if not prompt_meta_path or not os.path.isfile(prompt_meta_path):
             gr.Warning(message=_i18n("warn_missing_synthesis"))
-            return None
+            return None, gr.skip()
         if not target_meta_path or not os.path.isfile(target_meta_path):
             gr.Warning(message=_i18n("warn_missing_synthesis"))
-            return None
+            return None, gr.skip()
         control = _control_to_internal(control)
         auto_shift = _yes_no_to_bool(auto_shift, default=True)
         seed = int(seed)
         torch.manual_seed(seed)
         np.random.seed(seed)
         random.seed(seed)
+
+        # 若啟用自動變調且使用者未手動指定 (pitch_shift == 0)，採用原作者演算法計算對齊半音數
+        effective_pitch_shift = int(pitch_shift)
+        if auto_shift and effective_pitch_shift == 0:
+            effective_pitch_shift = compute_auto_pitch_shift(
+                prompt_meta_path, target_meta_path, control=control
+            )
+            print(
+                f"[Auto Shift] 原作者自動變調演算法計算結果: {effective_pitch_shift:+d} 個半音 (Prompt 與 Target 音高對齊)",
+                flush=True,
+            )
 
         # --- repeat JSON 分割流程 ---
         # 僅在「score 控制 + 上傳了 MIDI 與 repeat JSON」時才做切割；
@@ -1178,13 +1202,13 @@ def _run_synthesis(
                 language=target_lyric_lang,
                 control=control,
                 auto_shift=auto_shift,
-                pitch_shift=int(pitch_shift),
+                pitch_shift=effective_pitch_shift,
                 n_step=int(n_step),
                 cfg=float(cfg),
                 session_id=_session,
             )
             if _merged:
-                return _merged
+                return _merged, gr.update(value=effective_pitch_shift)
             print("segmented synthesis unavailable; falling back to whole-song.",
                   file=sys.stderr, flush=True)
 
@@ -1194,17 +1218,17 @@ def _run_synthesis(
             target_metadata_path=target_meta_path,
             control=control,
             auto_shift=auto_shift,
-            pitch_shift=int(pitch_shift),
+            pitch_shift=effective_pitch_shift,
             n_step=int(n_step),
             cfg=float(cfg),
         )
         if not ok or merged is None:
             print(msg or "synthesis failed", file=sys.stderr, flush=True)
-            return None
-        return str(merged)
+            return None, gr.skip()
+        return str(merged), gr.update(value=effective_pitch_shift)
     except Exception:
         _print_exception("_run_synthesis")
-        return None
+        return None, gr.skip()
 
 
 def _instruction_md() -> str:
@@ -1378,7 +1402,7 @@ def render_interface() -> gr.Blocks:
                 auto_shift = gr.Dropdown(
                     label=_i18n("auto_shift_label"),
                     choices=[(_i18n("option_yes"), "yes"), (_i18n("option_no"), "no")],
-                    value="no",
+                    value="yes",
                     interactive=True,
                     scale=1,
                 )
@@ -1571,7 +1595,7 @@ def render_interface() -> gr.Blocks:
                 target_midi_json,
                 target_lyric_lang,
             ],
-            outputs=[output_audio],
+            outputs=[output_audio, pitch_shift],
         )
 
     return page
