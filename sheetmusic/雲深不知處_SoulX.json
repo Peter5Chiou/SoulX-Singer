@@ -21,18 +21,22 @@
     {
       "seg": 1,
       "start_s": 0.0,
-      "end_s": 64.0,
+      "end_s": 48.0,
       "start_ms": 0,
-      "end_ms": 64000,
-      "lyrics_verse": 1
+      "end_ms": 48000,
+      "lyrics_verse": 1,
+      "start_playback_measure": 1,
+      "end_playback_measure": 18
     },
     {
       "seg": 2,
-      "start_s": 64.0,
+      "start_s": 48.0,
       "end_s": 90.667,
-      "start_ms": 64000,
+      "start_ms": 48000,
       "end_ms": 90667,
-      "lyrics_verse": 2
+      "lyrics_verse": 1,
+      "start_playback_measure": 19,
+      "end_playback_measure": 34
     }
   ],
   "schema_version": 2,
@@ -191,7 +195,7 @@
       "is_refrain": false,
       "start_tick": 21120,
       "end_tick": 23040,
-      "lyrics": "山的故",
+      "lyrics": "山的故事",
       "start_s": 29.333304,
       "start_ms": 29333,
       "end_s": 31.999968,
@@ -356,11 +360,11 @@
     {
       "playback_index": 25,
       "measure": 9,
-      "lyrics_verse": 2,
+      "lyrics_verse": 1,
       "is_refrain": false,
       "start_tick": 46080,
       "end_tick": 48000,
-      "lyrics": "",
+      "lyrics": "我只是偶然的",
       "start_s": 63.999936,
       "start_ms": 64000,
       "end_s": 66.6666,
@@ -369,11 +373,11 @@
     {
       "playback_index": 26,
       "measure": 10,
-      "lyrics_verse": 2,
+      "lyrics_verse": 1,
       "is_refrain": false,
       "start_tick": 48000,
       "end_tick": 49920,
-      "lyrics": "",
+      "lyrics": "過客",
       "start_s": 66.6666,
       "start_ms": 66667,
       "end_s": 69.333264,
@@ -382,11 +386,11 @@
     {
       "playback_index": 27,
       "measure": 11,
-      "lyrics_verse": 2,
+      "lyrics_verse": 1,
       "is_refrain": false,
       "start_tick": 49920,
       "end_tick": 51840,
-      "lyrics": "",
+      "lyrics": "想知道一些-",
       "start_s": 69.333264,
       "start_ms": 69333,
       "end_s": 71.999928,
@@ -395,11 +399,11 @@
     {
       "playback_index": 28,
       "measure": 12,
-      "lyrics_verse": 2,
+      "lyrics_verse": 1,
       "is_refrain": false,
       "start_tick": 51840,
       "end_tick": 53760,
-      "lyrics": "",
+      "lyrics": "山的故事",
       "start_s": 71.999928,
       "start_ms": 72000,
       "end_s": 74.666592,
@@ -408,11 +412,11 @@
     {
       "playback_index": 29,
       "measure": 13,
-      "lyrics_verse": 2,
+      "lyrics_verse": 1,
       "is_refrain": false,
       "start_tick": 53760,
       "end_tick": 55680,
-      "lyrics": "",
+      "lyrics": "卻又把萬千的",
       "start_s": 74.666592,
       "start_ms": 74667,
       "end_s": 77.333256,
@@ -421,11 +425,11 @@
     {
       "playback_index": 30,
       "measure": 14,
-      "lyrics_verse": 2,
+      "lyrics_verse": 1,
       "is_refrain": false,
       "start_tick": 55680,
       "end_tick": 57600,
-      "lyrics": "",
+      "lyrics": "祝福藏",
       "start_s": 77.333256,
       "start_ms": 77333,
       "end_s": 79.99992,
@@ -434,11 +438,11 @@
     {
       "playback_index": 31,
       "measure": 15,
-      "lyrics_verse": 2,
+      "lyrics_verse": 1,
       "is_refrain": false,
       "start_tick": 57600,
       "end_tick": 59520,
-      "lyrics": "",
+      "lyrics": "在這雲深不知",
       "start_s": 79.99992,
       "start_ms": 80000,
       "end_s": 82.666584,
@@ -485,6 +489,6 @@
     }
   ],
   "split_points": [
-    24
+    18
   ]
 }

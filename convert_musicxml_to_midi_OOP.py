@@ -595,8 +595,11 @@ class PlaybackExpander:
             ))
 
             # 第二遍：跳過 1st ending，接 2nd ending，再接到結尾
+            # 若樂譜只有一段歌詞，反覆時仍唱第 1 段，不要硬套不存在的第 2 段，
+            # 否則 JSON 會出現 lyrics_verse=2 但歌詞全空的小節。
+            second_verse = 2 if len(verse_order) > 1 else 1
             st = current_time_s
-            append_notes(notes_in(fwd_m, e1.start_measure - 1), 2)
+            append_notes(notes_in(fwd_m, e1.start_measure - 1), second_verse)
             if e2 is not None:
                 append_notes(notes_in(e2.start_measure, e2.end_measure), 1)
                 append_notes(notes_in(e2.end_measure + 1, max_m), 1)
@@ -605,7 +608,7 @@ class PlaybackExpander:
             segments.append(Segment(
                 seg=2, start_s=st, end_s=current_time_s,
                 start_ms=int(round(st * 1000)), end_ms=int(round(current_time_s * 1000)),
-                lyrics_verse=2
+                lyrics_verse=second_verse
             ))
 
         elif complex_found or not any(mk.direction == 'backward' for mk in markers):
@@ -804,7 +807,12 @@ class JsonReportExporter:
                 tick += duration_ticks
                 measures[-1]['end_tick'] = tick
                 if include_lyrics and not note.is_rest:
-                    measures[-1]['lyrics'] += lyrics.get(note.verse_number, '')
+                    # 與 MIDI 輸出端一致：該段沒有歌詞時退回第 1 段，
+                    # 避免 JSON 與 MIDI 的歌詞不一致（例如單段歌詞的反覆段）。
+                    text = lyrics.get(note.verse_number, '')
+                    if not text and note.verse_number != 1:
+                        text = lyrics.get(1, '')
+                    measures[-1]['lyrics'] += text
         for measure in measures:
             for edge in ('start', 'end'):
                 seconds = measure[edge + '_tick'] * seconds_per_tick
