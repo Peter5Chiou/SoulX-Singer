@@ -125,17 +125,21 @@ class RepeatMarker:
 
 @dataclass
 class Ending:
-    """MusicXML 的 1st/2nd ending 範圍（以 measure number 表示）"""
-    number: int
+    """MusicXML 的房子反覆範圍（支援單一編號如 1 或多重編號如 1,2,3）"""
+    numbers: List[int]
     start_measure: int
     end_measure: int
+
+    @property
+    def number(self) -> int:
+        return self.numbers[0] if self.numbers else 1
 
 
 def parse_endings(xml_path: str) -> List[Ending]:
     """從 MusicXML 原始檔解析 <ending> 的起訖小節。
 
     music21 會忽略 <ending> 元素，因此這裡直接讀 XML。支援有/無 namespace
-    的 MusicXML。
+    的 MusicXML，並支援逗號分隔的多重房子編號（例如 number="1,2,3"）。
     """
     try:
         root = ET.parse(xml_path).getroot()
@@ -146,27 +150,27 @@ def parse_endings(xml_path: str) -> List[Ending]:
     if root.tag.startswith('{'):
         ns = root.tag.split('}')[0] + '}'
 
-    ranges: Dict[int, Dict[str, int]] = {}
+    ranges: Dict[Tuple[int, ...], Dict[str, int]] = {}
     for measure in root.iter(f'{ns}measure'):
         try:
             m_num = int(measure.get('number'))
         except (TypeError, ValueError):
             continue
         for ending in measure.iter(f'{ns}ending'):
-            try:
-                num = int(ending.get('number', '1'))
-            except (TypeError, ValueError):
-                num = 1
+            raw_num = ending.get('number', '1')
+            nums = tuple(int(x.strip()) for x in raw_num.split(',') if x.strip().isdigit())
+            if not nums:
+                nums = (1,)
             typ = ending.get('type', '')
             if typ == 'start':
-                ranges.setdefault(num, {})['start'] = m_num
+                ranges.setdefault(nums, {})['start'] = m_num
             elif typ in ('stop', 'discontinue'):
-                ranges.setdefault(num, {})['end'] = m_num
+                ranges.setdefault(nums, {})['end'] = m_num
 
     endings: List[Ending] = []
-    for num, rng in sorted(ranges.items()):
+    for nums, rng in sorted(ranges.items(), key=lambda item: item[0][0]):
         if 'start' in rng and 'end' in rng:
-            endings.append(Ending(num, rng['start'], rng['end']))
+            endings.append(Ending(list(nums), rng['start'], rng['end']))
     return endings
 
 
@@ -366,8 +370,7 @@ class MusicXmlParser:
                     if same_pitch and contiguous:
                         el_tie = getattr(el.tie, 'type', None)
                         prev_tie = getattr(prev.tie, 'type', None)
-                        if (el_tie in ('stop', 'continue') or prev_tie in ('start', 'continue')) \
-                                and not LyricProcessor.lyrics_conflict(prev, el):
+                        if (el_tie in ('stop', 'continue') or prev_tie in ('start', 'continue'))                                 and not LyricProcessor.lyrics_conflict(prev, el):
                             is_tie = True
 
             if isinstance(el, music21.note.Rest):
@@ -467,9 +470,6 @@ class RepeatAnalyzer:
                     for direction in dirs:
                         markers.append(RepeatMarker(m_num, direction, m_offset_s))
 
-                if getattr(bl, 'ending', None):
-                    complex_found = True
-
         nav_info = None
         if ds_m is not None and fine_m is not None:
             nav_info = NavigationInfo(nav_type='ds_al_fine', segno_m=segno_m, fine_m=fine_m, jump_m=ds_m)
@@ -557,24 +557,30 @@ class PlaybackExpander:
                     lyrics_verse=v
                 ))
 
-        elif (not complex_found) and any(mk.direction == 'forward' for mk in markers) \
-                and any(mk.direction == 'backward' for mk in markers) \
-                and any(e.number == 1 for e in (endings or [])):
-            # --- 情況 D: 標準反覆 + 1st/2nd endings ---
+        elif (not complex_found) and any(mk.direction == 'forward' for mk in markers)                 and any(mk.direction == 'backward' for mk in markers)                 and any(1 in e.numbers for e in (endings or [])):
+            # --- 情況 D: 標準反覆 + 單一或多重 endings (如 [1,2,3 ... :|| [4) ---
             forward_measures = [mk.measure for mk in markers if mk.direction == 'forward']
             backward_measures = [mk.measure for mk in markers if mk.direction == 'backward']
             fwd_m = min(forward_measures)
             bwd_m = max(backward_measures)
-            e1 = next(e for e in endings if e.number == 1)
-            e2 = next((e for e in endings if e.number == 2), None)
             max_m = max((n.measure_number for n in self.notes if n.measure_number is not None), default=bwd_m)
 
-            def notes_in(start_m, end_m):
+            # 找出總共需要執行幾輪（例如 endings 有 [1,2,3] 和 [4]，總輪數就是 4）
+            all_ending_nums = [num for e in endings for num in e.numbers]
+            total_passes = max(all_ending_nums) if all_ending_nums else 2
+
+            # 主體共用的小節範圍（從反覆起點到第一個 ending 開始之前）
+            first_ending_start = min(e.start_measure for e in endings)
+            last_ending_end = max(e.end_measure for e in endings)
+
+            def notes_in(start_m: int, end_m: int) -> List[NoteEvent]:
+                if start_m > end_m:
+                    return []
                 return [n for n in self.notes if n.measure_number is not None and start_m <= n.measure_number <= end_m]
 
             current_time_s = 0.0
 
-            def append_notes(note_list, verse):
+            def append_notes(note_list: List[NoteEvent], verse: int):
                 nonlocal current_time_s
                 for n in note_list:
                     text = n.lyrics.get(verse, "")
@@ -583,33 +589,38 @@ class PlaybackExpander:
                     expanded_notes.append(ExpandedNote(n.pitch, n.quarter_length, text, n.measure_number, verse, False, n.measure_fragments))
                     current_time_s += n.quarter_length * self.second_per_beat
 
-            # 第一遍：intro + 反覆段（含 1st ending）
-            st = current_time_s
-            if fwd_m > 1:
-                append_notes(notes_in(1, fwd_m - 1), 1)
-            append_notes(notes_in(fwd_m, bwd_m), 1)
-            segments.append(Segment(
-                seg=1, start_s=st, end_s=current_time_s,
-                start_ms=int(round(st * 1000)), end_ms=int(round(current_time_s * 1000)),
-                lyrics_verse=1
-            ))
+            for pass_num in range(1, total_passes + 1):
+                st = current_time_s
+                # 若該輪有對應的歌詞段（例如第 1~4 輪對應第 1~4 段歌詞），就套用該段；否則退回第 1 段
+                current_verse = pass_num if pass_num in verse_order else 1
 
-            # 第二遍：跳過 1st ending，接 2nd ending，再接到結尾
-            # 若樂譜只有一段歌詞，反覆時仍唱第 1 段，不要硬套不存在的第 2 段，
-            # 否則 JSON 會出現 lyrics_verse=2 但歌詞全空的小節。
-            second_verse = 2 if len(verse_order) > 1 else 1
-            st = current_time_s
-            append_notes(notes_in(fwd_m, e1.start_measure - 1), second_verse)
-            if e2 is not None:
-                append_notes(notes_in(e2.start_measure, e2.end_measure), 1)
-                append_notes(notes_in(e2.end_measure + 1, max_m), 1)
-            else:
-                append_notes(notes_in(bwd_m + 1, max_m), 1)
-            segments.append(Segment(
-                seg=2, start_s=st, end_s=current_time_s,
-                start_ms=int(round(st * 1000)), end_ms=int(round(current_time_s * 1000)),
-                lyrics_verse=second_verse
-            ))
+                # 1. 僅第 1 輪播放前奏 (Intro)
+                if pass_num == 1 and fwd_m > 1:
+                    append_notes(notes_in(1, fwd_m - 1), current_verse)
+
+                # 2. 播放反覆區段的主體旋律
+                append_notes(notes_in(fwd_m, first_ending_start - 1), current_verse)
+
+                # 3. 尋找屬於這一輪 (pass_num) 的房子
+                matching_ending = next((e for e in endings if pass_num in e.numbers), None)
+                if matching_ending is not None:
+                    append_notes(notes_in(matching_ending.start_measure, matching_ending.end_measure), current_verse)
+                elif pass_num == total_passes:
+                    # 若最後一輪沒有明確寫出最後一間房子（例如只有 [1,2,3 沒有 [4），直接接 bwd_m 之後的小節
+                    append_notes(notes_in(bwd_m + 1, max_m), current_verse)
+
+                # 4. 最後一輪結束後，接上所有房子之後的尾奏 (Outro)
+                if pass_num == total_passes and last_ending_end < max_m:
+                    append_notes(notes_in(last_ending_end + 1, max_m), current_verse)
+
+                segments.append(Segment(
+                    seg=pass_num,
+                    start_s=st,
+                    end_s=current_time_s,
+                    start_ms=int(round(st * 1000)),
+                    end_ms=int(round(current_time_s * 1000)),
+                    lyrics_verse=current_verse
+                ))
 
         elif complex_found or not any(mk.direction == 'backward' for mk in markers):
             # --- 情況 B: 複雜未支援結構 或 無反覆小節線 ---
@@ -895,7 +906,7 @@ class MusicXmlToMidiService:
             elif nav_info:
                 print(f"偵測到導航結構 ({nav_info.nav_type})，已自動展開為標準演出順序。")
             elif endings:
-                print(f"偵測到反覆 endings: {[(e.number, e.start_measure, e.end_measure) for e in endings]}，已展開反覆順序。")
+                print(f"偵測到反覆 endings: {[(e.numbers, e.start_measure, e.end_measure) for e in endings]}，已展開反覆順序。")
 
             # 3. 展開順序
             expander = PlaybackExpander(notes, metadata.second_per_beat)
@@ -910,15 +921,12 @@ class MusicXmlToMidiService:
             JsonReportExporter.export(self.xml_path, midi_path, metadata, markers, complex_found,
                                       segments, json_path, expanded_notes, include_lyrics)
 
-            print(f"🎉 轉換成功！\nMIDI: {midi_path}\nJSON: {json_path}")
+            print(f"🎉 轉換成功！MIDI: {midi_path} JSON: {json_path}")
 
             if show_popup:
                 root_msg = tk.Tk()
                 root_msg.withdraw()
-                messagebox.showinfo(
-                    "成功",
-                    f"🎉 MIDI 轉換完成！\n已儲存至：\n{midi_path}\n\nRepeat 對應檔：\n{json_path}"
-                )
+                messagebox.showinfo("成功",f"🎉 MIDI 轉換完成！已儲存至：{midi_path} Repeat 對應檔：{json_path}" )
                 root_msg.destroy()
 
         except Exception as e:
@@ -926,7 +934,7 @@ class MusicXmlToMidiService:
             if show_popup:
                 root_err = tk.Tk()
                 root_err.withdraw()
-                messagebox.showerror("轉換失敗", f"發生錯誤：\n{str(e)}")
+                messagebox.showerror("轉換失敗", f"發生錯誤：{str(e)}")
                 root_err.destroy()
 
 
@@ -958,9 +966,7 @@ class ConverterAppUI:
 
         label = ttk.Label(
             self.root,
-            text=f"已載入: {os.path.basename(self.service.xml_path)}\n請選擇【主旋律歌詞軌】:",
-            font=("Arial", 10)
-        )
+            text=f"已載入: {os.path.basename(self.service.xml_path)} 請選擇【主旋律歌詞軌】:", font=("Arial", 10))
         label.pack(pady=15)
 
         self.combo = ttk.Combobox(self.root, values=track_names, state="readonly", width=35)

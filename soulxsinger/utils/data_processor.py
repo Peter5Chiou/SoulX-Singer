@@ -37,7 +37,51 @@ class DataProcessor:
         with open(phoneset_path, "r", encoding='utf-8') as f:
             phoneset = json.load(f)
         self.phone2idx = {ph: idx for idx, ph in enumerate(phoneset)}
-    
+        # Group known phonemes by their tone-stripped base (e.g. "zh_cun")
+        # so that a missing tone variant (e.g. "zh_cun3") can fall back to a
+        # trained variant instead of raising a KeyError.
+        self._base_to_phones = {}
+        for ph in phoneset:
+            base = ph.rstrip("0123456789")
+            self._base_to_phones.setdefault(base, []).append(ph)
+
+    def phoneme_to_idx(self, ph: str) -> int:
+        """Map a phoneme string to its embedding index.
+
+        The pretrained phoneset does not cover every syllable/tone
+        combination produced by the G2P front-end (for example ``zh_cun3``
+        for 忖 is absent while ``zh_cun1/2/4`` exist).  Rather than crashing
+        with a ``KeyError``, fall back to a known tone variant of the same
+        syllable, and finally to ``<UNK>``.
+        """
+        idx = self.phone2idx.get(ph)
+        if idx is not None:
+            return idx
+
+        base = ph.rstrip("0123456789")
+        candidates = self._base_to_phones.get(base)
+        if candidates:
+            # Prefer a neutral/other tone of the same syllable.  Tone is
+            # largely irrelevant for singing (the melody sets the pitch), so
+            # keeping the syllable identity is what matters.
+            for tone in ("4", "2", "1", "0", "5"):
+                cand = base + tone
+                if cand in self.phone2idx:
+                    print(
+                        f"[phoneme] '{ph}' not in phoneset; using '{cand}'",
+                        flush=True,
+                    )
+                    return self.phone2idx[cand]
+            print(
+                f"[phoneme] '{ph}' not in phoneset; using '{candidates[0]}'",
+                flush=True,
+            )
+            return self.phone2idx[candidates[0]]
+
+        unk = self.phone2idx.get("<UNK>", 0)
+        print(f"[phoneme] '{ph}' not in phoneset; using '<UNK>'", flush=True)
+        return unk
+
     def merge_phoneme(self, meta):
         merged_items = []
 
@@ -128,7 +172,7 @@ class DataProcessor:
         new_note_type = [1] + [note_type[k] for k in note2origin]
 
         return {
-            "phoneme": torch.tensor([self.phone2idx[x] for x in new_phonemes], device=self.device).unsqueeze(0),
+            "phoneme": torch.tensor([self.phoneme_to_idx(x) for x in new_phonemes], device=self.device).unsqueeze(0),
             "note_pitch": torch.tensor(new_note_pitch, device=self.device).unsqueeze(0),
             "note_type": torch.tensor(new_note_type, device=self.device).unsqueeze(0),
             "mel2note": mel2note.clone().detach().to(self.device).unsqueeze(0),
